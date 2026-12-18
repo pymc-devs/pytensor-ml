@@ -6,6 +6,7 @@ from pytensor.tensor.variable import TensorVariable
 from pytensor_ml.activations import _constant_like
 from pytensor_ml.base import Layer, UnaryLayerOp, _resolve_layer_name
 from pytensor_ml.layers.linear import Linear
+from pytensor_ml.layers.positional import RotaryEmbedding
 from pytensor_ml.state import Initializer
 
 
@@ -182,6 +183,11 @@ class MultiheadAttention(Layer):
     is_causal : bool, optional
         Apply a causal mask in the attention. Cannot be combined with cross-attention. Default is
         False.
+    rotary : RotaryEmbedding, optional
+        Rotate the per-head queries and keys by this embedding before scoring, at the positions
+        :meth:`__call__` receives. Values stay unrotated. Cannot be combined with cross-attention,
+        where the two sequences have separate positions. Default is None, which leaves the
+        attention position-agnostic.
     out_proj_initializer : Initializer, optional
         How the output projection's weight is drawn. The three input projections are unaffected, which is
         what a scaling applied only to the projection writing back into a residual stream needs. Xavier
@@ -209,6 +215,19 @@ class MultiheadAttention(Layer):
         X = Input("X", shape=(None, 128, 256))
         context = Input("context", shape=(None, 77, 512))
         attended = MultiheadAttention("attn", n_embd=256, n_head=8, kv_dim=512)(X, context)
+
+    Encode position by rotating queries and keys, which needs the position of every token at call
+    time:
+
+    .. code-block:: python
+
+        import pytensor.tensor as pt
+
+        from pytensor_ml.layers import Input, MultiheadAttention, RotaryEmbedding
+
+        X = Input("X", shape=(None, 128, 256))
+        attention = MultiheadAttention("attn", n_embd=256, n_head=8, rotary=RotaryEmbedding("rope"))
+        attended = attention(X, position_ids=pt.arange(128))
     """
 
     def __init__(
@@ -222,6 +241,7 @@ class MultiheadAttention(Layer):
         fused_qkv: bool = False,
         bias: bool = True,
         is_causal: bool = False,
+        rotary: RotaryEmbedding | None = None,
         out_proj_initializer: Initializer | None = None,
     ):
         if n_embd % n_head != 0:
@@ -238,6 +258,13 @@ class MultiheadAttention(Layer):
         self.kv_dim = kv_dim if kv_dim is not None else n_embd
         self.is_causal = is_causal
         self.fused_qkv = fused_qkv
+        self.rotary = rotary
+
+        if rotary is not None and self.head_dim % 2:
+            raise ValueError(
+                f"{self.name} rotates channel pairs within each head, so n_embd / n_head must be "
+                f"even, got {self.head_dim}."
+            )
 
         if fused_qkv and self.kv_dim != n_embd:
             raise ValueError(
@@ -286,6 +313,7 @@ class MultiheadAttention(Layer):
         x: pt.TensorLike,
         kv: pt.TensorLike | None = None,
         mask: pt.TensorLike | None = None,
+        position_ids: pt.TensorLike | None = None,
     ) -> pt.TensorVariable:
         """
         Attend over ``x``, of shape ``(batch, seq, n_embd)``.
@@ -299,6 +327,9 @@ class MultiheadAttention(Layer):
             length. Defaults to ``x``, which is self-attention.
         mask : TensorLike, optional
             Additive mask broadcast over the attention scores.
+        position_ids : TensorLike, optional
+            Position of every token, of shape ``(seq,)`` or ``(batch, seq)``. Required when the
+            layer was built with ``rotary``, and rejected otherwise.
 
         Returns
         -------
@@ -316,6 +347,22 @@ class MultiheadAttention(Layer):
                 f"attending over, so is_causal and kv are mutually exclusive."
             )
 
+        if kv is not None and self.rotary is not None:
+            raise ValueError(
+                f"{self.name} rotates queries and keys by one set of positions, and a second input "
+                f"has positions of its own, so rotary and kv are mutually exclusive."
+            )
+        if self.rotary is not None and position_ids is None:
+            raise ValueError(
+                f"{self.name} was built with rotary and has nothing to rotate by. Pass "
+                f"position_ids, one position per token, such as pt.arange(seq)."
+            )
+        if self.rotary is None and position_ids is not None:
+            raise ValueError(
+                f"{self.name} got position_ids but was built without rotary, so they have nothing "
+                f"to act on. Build the layer with rotary=RotaryEmbedding(...) or drop position_ids."
+            )
+
         x = pt.as_tensor(x)
         kv = x if kv is None else pt.as_tensor(kv)
 
@@ -329,6 +376,11 @@ class MultiheadAttention(Layer):
         q = self._split_heads(queries, self.n_head)
         k = self._split_heads(key_states, self.n_kv_head)
         v = self._split_heads(value_states, self.n_kv_head)
+
+        if self.rotary is not None:
+            assert position_ids is not None
+            q = self.rotary(q, position_ids)
+            k = self.rotary(k, position_ids)
 
         if mask is not None:
             mask = pt.as_tensor(mask)
