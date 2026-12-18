@@ -222,7 +222,10 @@ class KeyMap:
                     f"A transform is missing or wrong -- a square kernel transposed the wrong way has "
                     f"the right shape and the wrong numbers, so this check is the only one that fires."
                 )
-            parameter.set_value(array.astype(parameter.type.dtype, copy=False), borrow=True)
+            # A transform returns a view with permuted strides. Stored that way, every call of a
+            # function compiled for a backend that needs C order would lay the weight out again.
+            array = np.asarray(array, dtype=parameter.type.dtype, order="C")
+            parameter.set_value(array, borrow=True)
 
         ignored = {rename(key) for key in self._ignored}
         surplus = sorted(checkpoint - set(names.values()) - ignored)
