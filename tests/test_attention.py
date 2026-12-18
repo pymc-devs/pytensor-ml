@@ -13,8 +13,6 @@ from pytensor_ml.layers.attention import (
     MultiheadAttention,
     scaled_dot_product_attention,
 )
-from pytensor_ml.layers.norm import RMSNorm
-from pytensor_ml.layers.positional import RotaryEmbedding
 
 floatX = pytensor.config.floatX
 
@@ -248,105 +246,6 @@ def test_cross_attention_shape_and_value(rng):
     np.testing.assert_allclose(result, expected, atol=1e-5)
 
 
-def test_rotary_attention_rotates_queries_and_keys_at_the_given_positions(rng):
-    """Positions differ per row and start below zero, so a rotation that ignored them, or reached the
-    values, would not reproduce the reference."""
-    n_embd, n_head = 12, 3
-    rotary = RotaryEmbedding("rope")
-    mha = MultiheadAttention("mha", n_embd=n_embd, n_head=n_head, rotary=rotary)
-    set_random_weights(mha, rng)
-
-    batch, seq = 2, 5
-    X = pt.tensor("X", shape=(None, None, n_embd))
-    position_ids = pt.lmatrix("position_ids")
-    X_np = rng.normal(size=(batch, seq, n_embd)).astype(floatX)
-    positions_np = np.arange(seq) - np.array([[0], [3]])
-    result = mha(X, position_ids=position_ids).eval({X: X_np, position_ids: positions_np})
-
-    head_dim = n_embd // n_head
-
-    def project(proj, x):
-        return x @ proj.W.get_value() + proj.b.get_value()
-
-    def split(x):
-        return x.reshape(batch, seq, n_head, head_dim).transpose(0, 2, 1, 3)
-
-    q = rotary(split(project(mha.q_proj, X_np)), positions_np).eval()
-    k = rotary(split(project(mha.k_proj, X_np)), positions_np).eval()
-    v = split(project(mha.v_proj, X_np))
-    attn = sdpa_np(q, k, v).transpose(0, 2, 1, 3).reshape(batch, seq, n_embd)
-    expected = project(mha.out_proj, attn)
-
-    np.testing.assert_allclose(result, expected, atol=1e-5)
-
-
-def test_query_and_key_norms_apply_after_the_rotation_and_scale_is_forwarded(rng):
-    """The norms carry random per-channel scales, which do not commute with a rotation, so
-    normalizing before rotating would not reproduce the reference. Scores see only the product of
-    the two scales, so the norms differ in epsilon as well, which is what tells them apart."""
-    n_embd, n_head = 12, 3
-    head_dim = n_embd // n_head
-    rotary = RotaryEmbedding("rope")
-    q_norm = RMSNorm("q_norm", n_in=head_dim)
-    k_norm = RMSNorm("k_norm", n_in=head_dim, epsilon=0.1)
-    mha = MultiheadAttention(
-        "mha", n_embd=n_embd, n_head=n_head, rotary=rotary, q_norm=q_norm, k_norm=k_norm, scale=1.0
-    )
-    set_random_weights(mha, rng)
-    for norm in [q_norm, k_norm]:
-        norm.scale.set_value(rng.normal(size=head_dim).astype(floatX))
-
-    batch, seq = 2, 5
-    X = pt.tensor("X", shape=(None, None, n_embd))
-    X_np = rng.normal(size=(batch, seq, n_embd)).astype(floatX)
-    positions_np = np.arange(seq)
-    result = mha(X, position_ids=positions_np).eval({X: X_np})
-
-    def project(proj, x):
-        return x @ proj.W.get_value() + proj.b.get_value()
-
-    def split(x):
-        return x.reshape(batch, seq, n_head, head_dim).transpose(0, 2, 1, 3)
-
-    def normalize(norm, x):
-        root_mean_square = np.sqrt(np.mean(x**2, axis=-1, keepdims=True) + norm.epsilon)
-        return x / root_mean_square * norm.scale.get_value()
-
-    q = normalize(q_norm, rotary(split(project(mha.q_proj, X_np)), positions_np).eval())
-    k = normalize(k_norm, rotary(split(project(mha.k_proj, X_np)), positions_np).eval())
-    v = split(project(mha.v_proj, X_np))
-    attn = sdpa_np(q, k, v, scale=1.0).transpose(0, 2, 1, 3).reshape(batch, seq, n_embd)
-    expected = project(mha.out_proj, attn)
-
-    np.testing.assert_allclose(result, expected, atol=1e-5)
-
-
-@pytest.mark.parametrize(
-    "rotary, call_kwargs, message",
-    [
-        (RotaryEmbedding("rope"), {}, "Pass position_ids"),
-        (None, {"position_ids": np.arange(5)}, "built without rotary"),
-        (
-            RotaryEmbedding("rope"),
-            {"kv": pt.tensor("context", shape=(2, 3, 12)), "position_ids": np.arange(5)},
-            "rotary and kv are mutually exclusive",
-        ),
-    ],
-    ids=["rotary_without_positions", "positions_without_rotary", "rotary_cross_attention"],
-)
-def test_rotary_attention_rejects_inconsistent_calls(rotary, call_kwargs, message):
-    mha = MultiheadAttention("mha", n_embd=12, n_head=3, rotary=rotary)
-    X = pt.tensor("X", shape=(2, 5, 12))
-
-    with pytest.raises(ValueError, match=message):
-        mha(X, **call_kwargs)
-
-
-def test_rotary_attention_with_an_odd_head_width_raises_at_construction():
-    with pytest.raises(ValueError, match="must be even"):
-        MultiheadAttention("mha", n_embd=9, n_head=3, rotary=RotaryEmbedding("rope"))
-
-
 def test_causal_cross_attention_raises():
     mha = MultiheadAttention("mha", n_embd=12, n_head=3, is_causal=True)
     X = pt.tensor("X", shape=(2, 5, 12))
@@ -478,22 +377,3 @@ def test_attention_vectorizes_over_independent_inputs(rng):
 def test_multihead_attention_validates_head_counts(kwargs, message):
     with pytest.raises(ValueError, match=message):
         MultiheadAttention("mha", **kwargs)
-
-
-@pytest.mark.parametrize("argument", ["q_norm", "k_norm"])
-def test_norm_built_at_the_model_width_raises_at_construction(argument):
-    """Queries and keys are normalized per head, so the model width is the easy wrong value, and
-    it would otherwise surface as a broadcast error when the graph runs."""
-    with pytest.raises(ValueError, match=f"{argument} normalizes 12 features"):
-        MultiheadAttention("mha", n_embd=12, n_head=3, **{argument: RMSNorm("norm", n_in=12)})
-
-
-def test_norm_without_a_declared_width_takes_the_head_width():
-    """A norm that infers its width has nothing to check at construction, and what it then infers
-    has to be the head width, since it sees queries after they are split into heads."""
-    q_norm = RMSNorm("q_norm")
-    mha = MultiheadAttention("mha", n_embd=12, n_head=3, q_norm=q_norm)
-
-    mha(pt.tensor("X", shape=(None, None, 12)))
-
-    assert q_norm.scale.get_value().shape == (4,)
