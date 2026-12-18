@@ -15,7 +15,16 @@ def rng():
     return np.random.default_rng(sum(map(ord, "Rotary Test")))
 
 
-def rope_np(x, positions, *, base=10_000.0, pairing="half", scaling="none", scaling_factor=1.0):
+def rope_np(
+    x,
+    positions,
+    *,
+    base=10_000.0,
+    pairing="half",
+    rotary_dim=None,
+    scaling="none",
+    scaling_factor=1.0,
+):
     """
     RoPE reference built pair by pair from the explicit 2x2 rotations of the RoFormer definition, so
     a mistake in the pairing, a sign, or the frequency ladder cannot cancel out against the layer.
@@ -31,18 +40,19 @@ def rope_np(x, positions, *, base=10_000.0, pairing="half", scaling="none", scal
     positions = np.asarray(positions)
     head_dim = x.shape[-1]
     half = head_dim // 2
+    ladder_dim = head_dim if rotary_dim is None else rotary_dim
 
     if scaling == "ntk":
-        base = base * scaling_factor ** (head_dim / (head_dim - 2))
+        base = base * scaling_factor ** (ladder_dim / (ladder_dim - 2))
 
-    theta = np.array([base ** (-2.0 * i / head_dim) for i in range(half)])
+    theta = np.array([base ** (-2.0 * i / ladder_dim) for i in range(ladder_dim // 2)])
     if scaling == "linear":
         theta = theta / scaling_factor
 
-    out = np.empty_like(x)
+    out = x.copy()
     for lead in np.ndindex(*x.shape[:-2]):
         for step, position in enumerate(positions):
-            for i in range(half):
+            for i in range(ladder_dim // 2):
                 first, second = (i, i + half) if pairing == "half" else (2 * i, 2 * i + 1)
                 cos, sin = np.cos(position * theta[i]), np.sin(position * theta[i])
                 x_first, x_second = x[(*lead, step, first)], x[(*lead, step, second)]
@@ -351,6 +361,61 @@ def test_static_position_does_not_broadcast_over_a_dynamic_sequence(pairing):
         out.eval({x: np.ones((5, 8), dtype=floatX)})
 
 
+@pytest.mark.parametrize("pairing", ["half", "adjacent"])
+def test_partial_rotation_leaves_the_trailing_pairs_unrotated(pairing, rng):
+    x_np = rng.normal(size=(2, 3, 5, 8)).astype(floatX)
+    positions_np = np.arange(5) - 2
+
+    result = rotary_embedding(x_np, positions_np, pairing=pairing, rotary_dim=4).eval()
+
+    expected = rope_np(x_np, positions_np, pairing=pairing, rotary_dim=4)
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+def test_partial_rotation_reproduces_a_zero_padded_frequency_table(rng):
+    """Timestral writes a partial rotation as a full one whose frequency table is zero past the
+    rotated pairs, so the unrotated channels turn by a zero angle."""
+    head_dim, rotary_dim, base = 8, 4, 10_000.0
+    x_np = rng.normal(size=(2, 5, head_dim)).astype(floatX)
+    positions_np = np.arange(5)
+
+    inverse_frequencies = np.zeros(head_dim // 2)
+    inverse_frequencies[: rotary_dim // 2] = base ** -(np.arange(0, rotary_dim, 2) / rotary_dim)
+    angles = np.tile(positions_np[:, None] * inverse_frequencies, 2)
+    rotated_half = np.concatenate(
+        [-x_np[..., head_dim // 2 :], x_np[..., : head_dim // 2]], axis=-1
+    )
+    expected = x_np * np.cos(angles) + rotated_half * np.sin(angles)
+
+    result = RotaryEmbedding("rope", base=base, rotary_dim=rotary_dim)(x_np, positions_np).eval()
+
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("pairing", ["half", "adjacent"])
+def test_rotary_dim_equal_to_the_head_width_is_a_full_rotation(pairing, rng):
+    x_np = rng.normal(size=(3, 5, 8)).astype(floatX)
+    positions_np = np.arange(5)
+
+    full = rotary_embedding(x_np, positions_np, pairing=pairing).eval()
+    explicit = rotary_embedding(x_np, positions_np, pairing=pairing, rotary_dim=8).eval()
+
+    np.testing.assert_allclose(explicit, full, rtol=1e-12)
+
+
+def test_rotary_dim_wider_than_the_input_raises():
+    with pytest.raises(ValueError, match="more than the 8 channels"):
+        rotary_embedding(pt.tensor("x", shape=(4, 8)), pt.lvector("positions"), rotary_dim=10)
+
+
+def test_rotary_dim_wider_than_a_dynamic_input_raises_at_run_time():
+    x = pt.tensor("x", shape=(4, None))
+    out = rotary_embedding(x, np.arange(4), rotary_dim=8)
+
+    with pytest.raises(AssertionError, match="rotary_dim is 8"):
+        out.eval({x: np.ones((4, 4), dtype=floatX)})
+
+
 def test_odd_head_dimension_raises():
     with pytest.raises(ValueError, match="head_dim must be even"):
         rotary_embedding(pt.tensor("x", shape=(4, 7)), pt.lvector("positions"))
@@ -375,8 +440,19 @@ def test_positions_wider_than_input_raises():
         ({"scaling": "linear", "scaling_factor": float("nan")}, "scaling_factor must be positive"),
         ({"base": 0.0}, "base must be positive"),
         ({"base": float("nan")}, "base must be positive"),
+        ({"rotary_dim": 3}, "rotary_dim .* must be positive and even"),
+        ({"rotary_dim": 0}, "rotary_dim .* must be positive and even"),
     ],
-    ids=["bad_pairing", "bad_scaling", "bad_factor", "nan_factor", "zero_base", "nan_base"],
+    ids=[
+        "bad_pairing",
+        "bad_scaling",
+        "bad_factor",
+        "nan_factor",
+        "zero_base",
+        "nan_base",
+        "odd_rotary_dim",
+        "zero_rotary_dim",
+    ],
 )
 def test_invalid_options_raise(kwargs, match):
     with pytest.raises(ValueError, match=match):
@@ -385,8 +461,15 @@ def test_invalid_options_raise(kwargs, match):
         RotaryEmbedding("rope", **kwargs)
 
 
-def test_ntk_scaling_needs_more_than_two_channels():
-    with pytest.raises(ValueError, match="undefined for head_dim <= 2"):
+@pytest.mark.parametrize(
+    "head_dim, rotary_dim", [(2, None), (8, 2)], ids=["narrow_head", "narrow_rotation"]
+)
+def test_ntk_scaling_needs_more_than_two_rotated_channels(head_dim, rotary_dim):
+    with pytest.raises(ValueError, match="two or fewer channels rotate, got 2"):
         rotary_embedding(
-            pt.tensor("x", shape=(4, 2)), pt.lvector("positions"), scaling="ntk", scaling_factor=2.0
+            pt.tensor("x", shape=(4, head_dim)),
+            pt.lvector("positions"),
+            rotary_dim=rotary_dim,
+            scaling="ntk",
+            scaling_factor=2.0,
         )

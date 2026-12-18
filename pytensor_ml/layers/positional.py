@@ -2,6 +2,7 @@ from typing import Literal, get_args
 
 import pytensor.tensor as pt
 
+from pytensor.raise_op import Assert
 from pytensor.scalar import upcast
 from pytensor.tensor.type import float_dtypes
 from pytensor.tensor.variable import TensorVariable
@@ -21,6 +22,7 @@ def rotary_embedding(
     *,
     base: float = 10_000.0,
     pairing: Pairing = "half",
+    rotary_dim: int | None = None,
     scaling: Scaling = "none",
     scaling_factor: float = 1.0,
 ) -> TensorVariable:
@@ -59,6 +61,13 @@ def rotary_embedding(
     pairing : str, optional
         Pair channels across halves (``"half"`` [1]_) or consecutively (``"adjacent"`` [2]_). Must
         match the trained weights. Default is ``"half"``.
+    rotary_dim : int, optional
+        Number of channels to rotate, for a model that leaves part of each head unrotated. The first
+        ``rotary_dim // 2`` channel pairs rotate, on a frequency ladder that spans ``rotary_dim`` in
+        place of ``head_dim``, and the other pairs pass through unchanged. Under ``pairing="half"``
+        pair ``i`` joins channels ``i`` and ``i + head_dim // 2``, so the rotated channels are not
+        the leading ``rotary_dim`` channels. Must be even and at most ``head_dim``. Defaults to
+        ``head_dim`` when None.
     scaling : str, optional
         Context-extension scheme: ``"none"``, ``"linear"`` for position interpolation
         :cite:p:`chen2023interpolation`, or ``"ntk"`` for static NTK-aware scaling. Default is
@@ -92,13 +101,20 @@ def rotary_embedding(
     x = pt.as_tensor(x)
     position_ids = pt.as_tensor(position_ids)
 
-    _validate_options(pairing=pairing, scaling=scaling, base=base, scaling_factor=scaling_factor)
-    _validate_inputs(x=x, position_ids=position_ids)
+    _validate_options(
+        pairing=pairing,
+        rotary_dim=rotary_dim,
+        scaling=scaling,
+        base=base,
+        scaling_factor=scaling_factor,
+    )
+    _validate_inputs(x=x, position_ids=position_ids, rotary_dim=rotary_dim)
 
     rotated = RotaryEmbeddingLayer(
         name="RotaryEmbedding",
         base=float(base),
         pairing=pairing,
+        rotary_dim=rotary_dim,
         scaling=scaling,
         scaling_factor=float(scaling_factor),
     )(x, position_ids)
@@ -122,6 +138,9 @@ class RotaryEmbedding:
         Geometric base of the frequency ladder. Default is 10000.0.
     pairing : str, optional
         ``"half"`` or ``"adjacent"``. Default is ``"half"``.
+    rotary_dim : int, optional
+        Number of channels to rotate, as in :func:`rotary_embedding`. Defaults to the full width of
+        the input when None.
     scaling : str, optional
         ``"none"``, ``"linear"``, or ``"ntk"``. Default is ``"none"``.
     scaling_factor : float, optional
@@ -153,16 +172,22 @@ class RotaryEmbedding:
         *,
         base: float = 10_000.0,
         pairing: Pairing = "half",
+        rotary_dim: int | None = None,
         scaling: Scaling = "none",
         scaling_factor: float = 1.0,
     ):
         _validate_options(
-            pairing=pairing, scaling=scaling, base=base, scaling_factor=scaling_factor
+            pairing=pairing,
+            rotary_dim=rotary_dim,
+            scaling=scaling,
+            base=base,
+            scaling_factor=scaling_factor,
         )
 
         self.name = _resolve_layer_name(name, type(self).__name__, "base")
         self.base = base
         self.pairing = pairing
+        self.rotary_dim = rotary_dim
         self.scaling = scaling
         self.scaling_factor = scaling_factor
 
@@ -187,6 +212,7 @@ class RotaryEmbedding:
             position_ids=position_ids,
             base=self.base,
             pairing=self.pairing,
+            rotary_dim=self.rotary_dim,
             scaling=self.scaling,
             scaling_factor=self.scaling_factor,
         )
@@ -196,7 +222,7 @@ class RotaryEmbedding:
 
 
 class RotaryEmbeddingLayer(UnaryLayerOp):
-    __props__ = ("base", "pairing", "scaling", "scaling_factor")
+    __props__ = ("base", "pairing", "rotary_dim", "scaling", "scaling_factor")
 
     def build_inner_graph(self, x, position_ids):
         if position_ids.type.ndim > 0:
@@ -206,13 +232,20 @@ class RotaryEmbeddingLayer(UnaryLayerOp):
 
         static_head_dim = x.type.shape[-1]
         head_dim = x.shape[-1] if static_head_dim is None else static_head_dim
+        if static_head_dim is None and self.rotary_dim is not None:
+            # A static width is checked when the graph is built. A width only known at run time
+            # would otherwise fail inside the rotation, as a shape error that names neither.
+            x = Assert(
+                f"rotary_dim is {self.rotary_dim}, more than the channels of x. Pass a rotary_dim "
+                "of at most the width of x."
+            )(x, pt.ge(head_dim, self.rotary_dim))
         dtype = x.type.dtype
 
         # float16 cannot count past 2048 exactly or hold a base past 65504, so the angles are built
         # at float32 or wider and only their cosines and sines return to the input's dtype.
         angle_dtype = upcast(dtype, "float32")
         angular_frequencies = _angular_frequencies(
-            head_dim=head_dim,
+            rotary_dim=head_dim if self.rotary_dim is None else self.rotary_dim,
             dtype=angle_dtype,
             base=self.base,
             scaling=self.scaling,
@@ -224,20 +257,33 @@ class RotaryEmbeddingLayer(UnaryLayerOp):
         sin = pt.sin(angles).astype(dtype)
 
         first, second = _split_pairs(x=x, pairing=self.pairing, head_dim=head_dim)
-        rotated = _join_pairs(
-            x=x,
-            first=first * cos - second * sin,
-            second=second * cos + first * sin,
-            pairing=self.pairing,
-        )
+        if self.rotary_dim is None:
+            rotated_first, rotated_second = _rotate(first=first, second=second, cos=cos, sin=sin)
+        else:
+            n_rotated = self.rotary_dim // 2
+            leading_first, leading_second = _rotate(
+                first=first[..., :n_rotated], second=second[..., :n_rotated], cos=cos, sin=sin
+            )
+            rotated_first = pt.concatenate([leading_first, first[..., n_rotated:]], axis=-1)
+            rotated_second = pt.concatenate([leading_second, second[..., n_rotated:]], axis=-1)
+
+        rotated = _join_pairs(x=x, first=rotated_first, second=rotated_second, pairing=self.pairing)
 
         return [rotated]
 
 
-def _validate_options(pairing: str, scaling: str, base: float, scaling_factor: float) -> None:
-    """Reject unknown pairing and scaling options, and frequencies that are not positive."""
+def _validate_options(
+    pairing: str, rotary_dim: int | None, scaling: str, base: float, scaling_factor: float
+) -> None:
+    """Reject unknown options, a rotated width that is not whole pairs, and frequencies that are
+    not positive."""
     if pairing not in _PAIRINGS:
         raise ValueError(f"pairing must be one of {_PAIRINGS}, got {pairing!r}")
+    if rotary_dim is not None and (rotary_dim <= 0 or rotary_dim % 2):
+        raise ValueError(
+            f"rotary_dim counts the channels of whole rotated pairs, so it must be positive and "
+            f"even, got {rotary_dim}."
+        )
     if scaling not in _SCALINGS:
         raise ValueError(f"scaling must be one of {_SCALINGS}, got {scaling!r}")
     if not base > 0:
@@ -246,7 +292,9 @@ def _validate_options(pairing: str, scaling: str, base: float, scaling_factor: f
         raise ValueError(f"scaling_factor must be positive, got {scaling_factor}")
 
 
-def _validate_inputs(x: TensorVariable, position_ids: TensorVariable) -> None:
+def _validate_inputs(
+    x: TensorVariable, position_ids: TensorVariable, rotary_dim: int | None
+) -> None:
     """Reject inputs whose dtype or static shape cannot be rotated."""
     if x.type.dtype not in float_dtypes:
         raise ValueError(
@@ -273,6 +321,11 @@ def _validate_inputs(x: TensorVariable, position_ids: TensorVariable) -> None:
             f"RotaryEmbedding rotates channel pairs, so head_dim must be even, got {head_dim}. "
             "Project x to an even width first."
         )
+    if head_dim is not None and rotary_dim is not None and rotary_dim > head_dim:
+        raise ValueError(
+            f"rotary_dim is {rotary_dim}, more than the {head_dim} channels of x. Pass a rotary_dim "
+            f"of at most {head_dim}."
+        )
 
     if n_position_axes == 0:
         return
@@ -296,37 +349,45 @@ def _add_head_axes(
 
 
 def _angular_frequencies(
-    head_dim: int | TensorVariable, dtype: str, base: float, scaling: str, scaling_factor: float
+    rotary_dim: int | TensorVariable, dtype: str, base: float, scaling: str, scaling_factor: float
 ) -> TensorVariable:
     r"""
-    Angular frequencies :math:`\theta_i = \mathrm{base}^{-2i/d}`, one per rotated pair.
+    Angular frequencies :math:`\theta_i = \mathrm{base}^{-2i/d}`, one per rotated pair, where
+    :math:`d` is ``rotary_dim``.
 
     Returns
     -------
     angular_frequencies : TensorVariable
-        Shape ``(head_dim // 2,)``, dtype ``dtype``. Folds to a constant when ``head_dim`` is
+        Shape ``(rotary_dim // 2,)``, dtype ``dtype``. Folds to a constant when ``rotary_dim`` is
         static.
     """
-    dimension = pt.cast(head_dim, dtype)
+    dimension = pt.cast(rotary_dim, dtype)
     frequency_base = pt.as_tensor(base, dtype=dtype)
     if scaling == "ntk":
-        if isinstance(head_dim, int) and head_dim <= 2:
+        if isinstance(rotary_dim, int) and rotary_dim <= 2:
             raise ValueError(
                 "NTK scaling rescales the base by scaling_factor ** (d / (d - 2)), which is "
-                f"undefined for head_dim <= 2, got {head_dim}. Use scaling='linear' or a wider "
-                "head_dim."
+                f"undefined when two or fewer channels rotate, got {rotary_dim}. Use "
+                "scaling='linear', or rotate more channels with a wider head_dim or rotary_dim."
             )
         # Static NTK scaling changes the base independently of the sequence length.
         factor = pt.as_tensor(scaling_factor, dtype=dtype)
         frequency_base = frequency_base * factor ** (dimension / (dimension - 2))
 
-    exponent = pt.arange(0, head_dim, 2, dtype=dtype) / dimension
+    exponent = pt.arange(0, rotary_dim, 2, dtype=dtype) / dimension
     angular_frequencies = frequency_base**-exponent
 
     if scaling == "linear":
         angular_frequencies = angular_frequencies / pt.as_tensor(scaling_factor, dtype=dtype)
 
     return angular_frequencies
+
+
+def _rotate(
+    first: TensorVariable, second: TensorVariable, cos: TensorVariable, sin: TensorVariable
+) -> tuple[TensorVariable, TensorVariable]:
+    """Rotate every ``(first, second)`` channel pair by its angle."""
+    return first * cos - second * sin, second * cos + first * sin
 
 
 def _split_pairs(
