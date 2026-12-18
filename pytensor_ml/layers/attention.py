@@ -188,6 +188,15 @@ class MultiheadAttention(Layer):
         :meth:`__call__` receives. Values stay unrotated. Cannot be combined with cross-attention,
         where the two sequences have separate positions. Default is None, which leaves the
         attention position-agnostic.
+    q_norm : Layer, optional
+        Normalize the per-head queries with this layer over their last axis, of width
+        ``n_embd / n_head``, after any rotation and before scoring. Default is None.
+    k_norm : Layer, optional
+        Normalize the per-head keys the same way. It is a separate layer from ``q_norm`` because
+        each learns its own scale. Default is None.
+    scale : float, optional
+        Multiply the attention scores by this factor before the softmax. Pass 1.0 for a model
+        trained without one. Defaults to :math:`1/\sqrt{d_k}` when None.
     out_proj_initializer : Initializer, optional
         How the output projection's weight is drawn. The three input projections are unaffected, which is
         what a scaling applied only to the projection writing back into a residual stream needs. Xavier
@@ -228,6 +237,23 @@ class MultiheadAttention(Layer):
         X = Input("X", shape=(None, 128, 256))
         attention = MultiheadAttention("attn", n_embd=256, n_head=8, rotary=RotaryEmbedding("rope"))
         attended = attention(X, position_ids=pt.arange(128))
+
+    Normalize queries and keys within each head, which bounds the scores however large the
+    activations grow:
+
+    .. code-block:: python
+
+        from pytensor_ml.layers import Input, MultiheadAttention, RMSNorm
+
+        X = Input("X", shape=(None, 128, 256))
+        attention = MultiheadAttention(
+            "attn",
+            n_embd=256,
+            n_head=8,
+            q_norm=RMSNorm("attn_q_norm", n_in=32),
+            k_norm=RMSNorm("attn_k_norm", n_in=32),
+        )
+        attended = attention(X)
     """
 
     def __init__(
@@ -242,6 +268,9 @@ class MultiheadAttention(Layer):
         bias: bool = True,
         is_causal: bool = False,
         rotary: RotaryEmbedding | None = None,
+        q_norm: Layer | None = None,
+        k_norm: Layer | None = None,
+        scale: float | None = None,
         out_proj_initializer: Initializer | None = None,
     ):
         if n_embd % n_head != 0:
@@ -259,12 +288,25 @@ class MultiheadAttention(Layer):
         self.is_causal = is_causal
         self.fused_qkv = fused_qkv
         self.rotary = rotary
+        self.q_norm = q_norm
+        self.k_norm = k_norm
+        self.scale = scale
 
         if rotary is not None and self.head_dim % 2:
             raise ValueError(
                 f"{self.name} rotates channel pairs within each head, so n_embd / n_head must be "
                 f"even, got {self.head_dim}."
             )
+
+        for argument, norm in (("q_norm", q_norm), ("k_norm", k_norm)):
+            # Layer promises no n_in, so a layer that declares none goes unchecked.
+            declared = getattr(norm, "n_in", None)
+            if declared is not None and declared != self.head_dim:
+                raise ValueError(
+                    f"{self.name}'s {argument} normalizes {declared} features, but per-head "
+                    f"queries and keys are n_embd / n_head = {self.head_dim} wide. Build the "
+                    f"norm with n_in={self.head_dim}."
+                )
 
         if fused_qkv and self.kv_dim != n_embd:
             raise ValueError(
@@ -382,9 +424,16 @@ class MultiheadAttention(Layer):
             q = self.rotary(q, position_ids)
             k = self.rotary(k, position_ids)
 
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+        if self.k_norm is not None:
+            k = self.k_norm(k)
+
         if mask is not None:
             mask = pt.as_tensor(mask)
-        attn = scaled_dot_product_attention(q, k, v, mask=mask, is_causal=self.is_causal)
+        attn = scaled_dot_product_attention(
+            q, k, v, mask=mask, is_causal=self.is_causal, scale=self.scale
+        )
 
         # (..., n_head, seq, head_dim) -> (..., seq, n_head * head_dim)
         attn = pt.join_dims(attn.swapaxes(-3, -2), start_axis=-2, n_axes=2)
