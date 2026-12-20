@@ -4,7 +4,6 @@ import math
 from pathlib import Path
 
 import numpy as np
-import pytensor
 import pytensor.tensor as pt
 
 from pytensor.graph.basic import Variable
@@ -60,8 +59,7 @@ def timestral_forecast(
         of covariates. Default is False.
     known_covariates : bool or int, optional
         Add an input of covariates known over the context and the horizon. An integer also fixes
-        the number of covariates. Default is False. Covariates of either kind are numeric, and
-        :func:`encode_categorical_covariates` makes a categorical one numeric.
+        the number of covariates. Default is False. Covariates of either kind are numeric.
     context_shape : tuple of int or None, optional
         Static ``(series, variates, steps)`` shape of ``context``, where None leaves an axis free.
         The covariate inputs take their series and steps from it. A backend that needs concrete
@@ -173,104 +171,6 @@ def timestral_forecast(
         keys.load(weights.get_tensor, weights.keys())
 
     return [variable for variable in (context, past, known) if variable is not None], quantiles
-
-
-def encode_categorical_covariates(
-    context: np.ndarray, codes: np.ndarray, *, max_context: int, smooth: float = 1.0
-) -> np.ndarray:
-    r"""
-    Target-encode categorical covariates into the numeric covariates Timestral reads.
-
-    In each series, category :math:`c` becomes
-
-    .. math::
-
-        \frac{s \, \bar{y} + \sum_{t : c_t = c} y_t}{s + |\{t : c_t = c\}|},
-
-    where :math:`y` is the forward-filled target over the steps the model reads, :math:`\bar{y}`
-    is its mean, and :math:`s` is ``smooth``. Missing codes form a category of their own, and a
-    category the context never shows becomes the series mean.
-
-    Parameters
-    ----------
-    context : numpy.ndarray
-        Target of each series, of shape ``(series, steps)``, with NaN marking a missing value.
-    codes : numpy.ndarray
-        Category codes of shape ``(series, covariates, length)``, with NaN marking a missing one.
-        ``length`` is ``steps`` for a past covariate and ``steps + prediction_length`` for a known
-        one.
-    max_context : int
-        Number of most recent steps the model reads, as passed to :func:`timestral_forecast`.
-    smooth : float, optional
-        Weight of the series mean in each category mean. Default is 1.0.
-
-    Returns
-    -------
-    encoded : numpy.ndarray
-        Encoded covariates, shaped like ``codes``, to pass as past or known covariates.
-
-    Examples
-    --------
-    Encode a weekday code known 96 steps past the end of two series:
-
-    .. code-block:: python
-
-        import numpy as np
-
-        from pytensor_ml.models.architectures.timestral_forecast import (
-            encode_categorical_covariates,
-        )
-
-        context = np.random.default_rng(0).standard_normal((2, 1, 2000)).cumsum(-1)
-        weekday = np.tile(np.arange(2096) % 7, (2, 1, 1))
-
-        known = encode_categorical_covariates(context[:, 0], weekday, max_context=2000)
-        known.shape  # (2, 1, 2096)
-    """
-    codes = np.asarray(codes, dtype="float64")
-    if np.isinf(codes).any():
-        raise ValueError("Category codes must be finite or NaN, and codes holds an infinite value.")
-
-    context = np.asarray(context, dtype="float64")
-    n_steps = context.shape[-1]
-    observed = np.isfinite(context)
-
-    # The target is forward-filled from its first observation on. Earlier steps and steps the model
-    # does not read stay out of the category means.
-    last_observed = np.maximum.accumulate(np.where(observed, np.arange(n_steps), 0), axis=-1)
-    filled = np.take_along_axis(np.where(observed, context, 0.0), last_observed, axis=-1)
-    started = np.maximum.accumulate(observed, axis=-1)
-    target = np.where(started & (np.arange(n_steps) >= n_steps - max_context), filled, np.nan)
-
-    encoded = np.empty(codes.shape, dtype=pytensor.config.floatX)
-    for series, covariate in np.ndindex(*codes.shape[:2]):
-        row = codes[series, covariate]
-        encoded[series, covariate] = _target_encode(target[series], row, smooth)
-        # A missing code before the target starts is padding, not the missing category.
-        padding = np.isnan(target[series]) & np.isnan(row[:n_steps])
-        encoded[series, covariate, :n_steps][padding] = np.nan
-    return encoded
-
-
-def _target_encode(target: np.ndarray, codes: np.ndarray, smooth: float) -> np.ndarray:
-    """Encode one row of codes against one target, whose NaN entries stay out of the means."""
-    observed = np.isfinite(target)
-    values = np.where(observed, target, 0.0)
-    series_mean = values.sum() / max(observed.sum(), 1)
-
-    past_codes = codes[: len(target)]
-    categories = np.unique(past_codes[np.isfinite(past_codes)])
-    missing, unseen = len(categories), len(categories) + 1
-
-    seen = np.isin(codes, categories)
-    slots = np.where(np.isnan(codes), missing, unseen)
-    slots[seen] = np.searchsorted(categories, codes[seen])
-
-    past_slots = slots[: len(target)]
-    sums = np.bincount(past_slots, weights=values, minlength=unseen)
-    counts = np.bincount(past_slots, weights=observed.astype("float64"), minlength=unseen)
-    lookup = np.append((smooth * series_mean + sums) / (smooth + counts), series_mean)
-    return lookup[slots]
 
 
 def _covariate_count(covariates: bool | int) -> int | None:

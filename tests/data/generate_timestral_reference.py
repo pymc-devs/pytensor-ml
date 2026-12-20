@@ -152,6 +152,17 @@ def forecasts(model: TimestralModel, rng: np.random.Generator) -> dict[str, np.n
     arrays |= {f"covariate_{key}": array for key, array in covariate.items()}
     arrays["prediction_length"] = np.asarray(PREDICTION_LENGTH)
 
+    # The forecaster target-encodes a categorical covariate before the network reads it. Its
+    # encoding is stored, so the parity tests can pass it as a numeric known covariate.
+    codes = covariate["categorical_known_covariates"]
+    inputs, mask = forecaster._as_context(covariate["context"], None)
+    arrays["covariate_encoded_known_covariates"] = forecaster._encode_categorical(
+        forecaster._as_categorical(
+            codes, codes.shape[0], codes.shape[-1], "categorical_known_covariates"
+        ),
+        forecaster._encoding_target(inputs, mask),
+    ).numpy()
+
     options = {"single_pass": {"symmetric_averaging": False, "clip_nonnegative": False}}
     if symmetric:
         options["default"] = {}

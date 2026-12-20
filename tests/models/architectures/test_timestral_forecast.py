@@ -4,10 +4,7 @@ import numpy as np
 import pytensor
 import pytest
 
-from pytensor_ml.models.architectures.timestral_forecast import (
-    encode_categorical_covariates,
-    timestral_forecast,
-)
+from pytensor_ml.models.architectures.timestral_forecast import timestral_forecast
 from tests.conftest import REFERENCE_DATA
 
 DIRECTORY = REFERENCE_DATA / "tiny_timestral"
@@ -22,16 +19,13 @@ def expected_forecasts(directory):
     return np.load(directory / "expected_forecasts.npz")
 
 
-def covariate_arguments(directory, expected):
-    """The reference forecaster target-encodes the categorical covariate and appends it to the
-    numeric known covariates, which is the caller's step here."""
-    max_context = json.loads((directory / "config.json").read_text())["context_length"]
-    encoded = encode_categorical_covariates(
-        expected["covariate_context"][:, 0],
-        expected["covariate_categorical_known_covariates"],
-        max_context=max_context,
+def covariate_arguments(expected):
+    """The reference forecaster target-encodes its categorical covariate and appends it to the
+    numeric known covariates. The stored encoding is the forecaster's own."""
+    known = np.concatenate(
+        [expected["covariate_known_covariates"], expected["covariate_encoded_known_covariates"]],
+        axis=1,
     )
-    known = np.concatenate([expected["covariate_known_covariates"], encoded], axis=1)
     return (
         expected["covariate_context"].astype(floatX),
         expected["covariate_past_covariates"].astype(floatX),
@@ -88,7 +82,7 @@ def test_the_pipeline_forecasts_what_the_timestral_forecaster_forecasts_with_cov
         **options,
     )
 
-    result = pytensor.function(inputs, quantiles)(*covariate_arguments(directory, expected))
+    result = pytensor.function(inputs, quantiles)(*covariate_arguments(expected))
 
     np.testing.assert_allclose(
         result, expected[f"covariate_{label}_quantiles"], rtol=1e-4, atol=1e-5
@@ -99,7 +93,7 @@ def test_fixed_input_shapes_leave_the_forecast_unchanged():
     """With every input axis fixed, the forecast keeps its values and its own shape is fixed too,
     which a backend that needs concrete shapes depends on."""
     expected = expected_forecasts(DIRECTORY)
-    context, past, known = covariate_arguments(DIRECTORY, expected)
+    context, past, known = covariate_arguments(expected)
 
     inputs, quantiles = timestral_forecast(
         DIRECTORY,
@@ -151,42 +145,6 @@ def test_an_infinite_value_is_read_as_a_missing_one():
 
     np.testing.assert_array_equal(forecast(infinite), forecast(missing))
     assert not np.array_equal(forecast(missing), forecast(context))
-
-
-def test_categories_are_encoded_as_smoothed_means_of_the_target():
-    context = np.array([[np.nan, 1.0, 2.0, np.nan, 6.0]])
-    codes = np.array([[[np.nan, 0.0, 1.0, 0.0, np.nan, 1.0, 7.0, np.nan]]])
-
-    encoded = encode_categorical_covariates(context, codes, max_context=5)
-
-    # The gap at step 3 is filled with 2, so the target is [nan, 1, 2, 2, 6] with mean 2.75.
-    # Category 0 sees 1 and 2, category 1 sees 2, and the missing category sees 6.
-    mean = 2.75
-    category_0, category_1, missing = (mean + 3) / 3, (mean + 2) / 2, (mean + 6) / 2
-    np.testing.assert_allclose(
-        encoded[0, 0],
-        [np.nan, category_0, category_1, category_0, missing, category_1, mean, missing],
-    )
-
-
-def test_steps_older_than_the_context_cap_stay_out_of_the_category_means():
-    context = np.array([[10.0, 1.0, 2.0, 6.0]])
-    codes = np.array([[[0.0, 0.0, 1.0, 0.0, 1.0]]])
-
-    encoded = encode_categorical_covariates(context, codes, max_context=3)
-
-    # The model reads [1, 2, 6], with mean 3. Category 0 sees 1 and 6, and category 1 sees 2.
-    category_0, category_1 = (3 + 7) / 3, (3 + 2) / 2
-    np.testing.assert_allclose(
-        encoded[0, 0], [category_0, category_0, category_1, category_0, category_1]
-    )
-
-
-def test_an_infinite_category_code_raises():
-    with pytest.raises(ValueError, match="infinite"):
-        encode_categorical_covariates(
-            np.ones((1, 3)), np.array([[[0.0, np.inf, 1.0]]]), max_context=3
-        )
 
 
 def test_symmetric_averaging_rejects_asymmetric_quantile_levels():
