@@ -117,6 +117,19 @@ def test_load_applies_the_bound_transform():
     np.testing.assert_array_equal(layer.W.get_value(), checkpoint_weight.T)
 
 
+def test_load_stores_a_transformed_weight_in_c_order():
+    """A transform returns a strided view, and the MLX linker lays a weight stored that way out
+    again on every call."""
+    layer = Linear("fc", n_in=4, n_out=3)
+    keys = KeyMap()
+    keys.bind(layer.W, "fc.weight", transform=channels_last)
+
+    checkpoint_weight = np.arange(12, dtype=pytensor.config.floatX).reshape(3, 4)
+    keys.load({"fc.weight": checkpoint_weight}.__getitem__, ["fc.weight"])
+
+    assert layer.W.get_value(borrow=True).flags.c_contiguous
+
+
 def test_load_rejects_a_shape_mismatch():
     """The transform is the thing most likely to be wrong, and on a square kernel a wrong one keeps
     the right shape -- so this fires on everything else."""
