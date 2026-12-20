@@ -95,6 +95,30 @@ def test_the_pipeline_forecasts_what_the_timestral_forecaster_forecasts_with_cov
     )
 
 
+def test_fixed_input_shapes_leave_the_forecast_unchanged():
+    """With every input axis fixed, the forecast keeps its values and its own shape is fixed too,
+    which a backend that needs concrete shapes depends on."""
+    expected = expected_forecasts(DIRECTORY)
+    context, past, known = covariate_arguments(DIRECTORY, expected)
+
+    inputs, quantiles = timestral_forecast(
+        DIRECTORY,
+        prediction_length=int(expected["prediction_length"]),
+        past_covariates=past.shape[1],
+        known_covariates=known.shape[1],
+        context_shape=context.shape,
+    )
+
+    assert [variable.type.shape for variable in inputs] == [context.shape, past.shape, known.shape]
+    assert quantiles.type.shape == expected["covariate_default_quantiles"].shape
+    np.testing.assert_allclose(
+        pytensor.function(inputs, quantiles)(context, past, known),
+        expected["covariate_default_quantiles"],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
 def test_the_pipeline_follows_the_forecaster_options():
     """A context cap that is not a whole number of patches, blocks of one patch, which skip the
     move into the trained frame, and a cap on the forecasts tight enough to clip some of them. The

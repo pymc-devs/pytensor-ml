@@ -30,8 +30,9 @@ def timestral_forecast(
     directory: str | Path,
     *,
     prediction_length: int,
-    past_covariates: bool = False,
-    known_covariates: bool = False,
+    past_covariates: bool | int = False,
+    known_covariates: bool | int = False,
+    context_shape: tuple[int | None, int | None, int | None] | None = None,
     symmetric_averaging: bool = True,
     clip_nonnegative: bool = True,
     max_context: int | None = None,
@@ -46,7 +47,7 @@ def timestral_forecast(
     median fed back as context, moves every block into the frame it was trained in, and applies
     the test-time options. The defaults are those of Mistral's ``TimestralForecaster``. The number
     of blocks is fixed by ``prediction_length`` when the graph is built, and every other shape is
-    free. A NaN or infinite input value is a missing one.
+    free unless ``context_shape`` fixes it. A NaN or infinite input value is a missing one.
 
     Parameters
     ----------
@@ -54,12 +55,18 @@ def timestral_forecast(
         A directory holding the ``config.json`` and ``model.safetensors`` of a Timestral checkpoint.
     prediction_length : int
         Horizon in time steps.
-    past_covariates : bool, optional
-        Add an input of covariates known over the context only. Default is False.
-    known_covariates : bool, optional
-        Add an input of covariates known over the context and the horizon. Default is False.
-        Covariates of either kind are numeric, and :func:`encode_categorical_covariates` makes a
-        categorical one numeric.
+    past_covariates : bool or int, optional
+        Add an input of covariates known over the context only. An integer also fixes the number
+        of covariates. Default is False.
+    known_covariates : bool or int, optional
+        Add an input of covariates known over the context and the horizon. An integer also fixes
+        the number of covariates. Default is False. Covariates of either kind are numeric, and
+        :func:`encode_categorical_covariates` makes a categorical one numeric.
+    context_shape : tuple of int or None, optional
+        Static ``(series, variates, steps)`` shape of ``context``, where None leaves an axis free.
+        The covariate inputs take their series and steps from it. A backend that needs concrete
+        shapes, such as MLX, needs every axis of every input fixed. Default leaves every axis
+        free.
     symmetric_averaging : bool, optional
         Average the forecast with the reflected forecast of the negated inputs. Default is True.
     clip_nonnegative : bool, optional
@@ -116,8 +123,8 @@ def timestral_forecast(
     _check_config(config)
     _check_options(
         config,
-        covariates=past_covariates or known_covariates,
-        known_covariates=known_covariates,
+        covariates=bool(past_covariates or known_covariates),
+        known_covariates=bool(known_covariates),
         symmetric_averaging=symmetric_averaging,
     )
 
@@ -127,9 +134,22 @@ def timestral_forecast(
     with initial_values_from(EmptyInitializer()):
         model = _Timestral(config, keys)
 
-    context = pt.tensor3("context")
-    past = pt.tensor3("past_covariates") if past_covariates else None
-    known = pt.tensor3("known_covariates") if known_covariates else None
+    n_series, n_variates, n_steps = (None, None, None) if context_shape is None else context_shape
+    known_steps = None if n_steps is None else n_steps + prediction_length
+
+    context = pt.tensor("context", shape=(n_series, n_variates, n_steps))
+    past = (
+        pt.tensor("past_covariates", shape=(n_series, _covariate_count(past_covariates), n_steps))
+        if past_covariates
+        else None
+    )
+    known = (
+        pt.tensor(
+            "known_covariates", shape=(n_series, _covariate_count(known_covariates), known_steps)
+        )
+        if known_covariates
+        else None
+    )
 
     quantiles = _forecast(
         model,
@@ -251,6 +271,10 @@ def _target_encode(target: np.ndarray, codes: np.ndarray, smooth: float) -> np.n
     counts = np.bincount(past_slots, weights=observed.astype("float64"), minlength=unseen)
     lookup = np.append((smooth * series_mean + sums) / (smooth + counts), series_mean)
     return lookup[slots]
+
+
+def _covariate_count(covariates: bool | int) -> int | None:
+    return None if isinstance(covariates, bool) else covariates
 
 
 def _check_options(
