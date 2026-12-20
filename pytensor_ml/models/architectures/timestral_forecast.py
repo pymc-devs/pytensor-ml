@@ -348,8 +348,8 @@ def _forecast(
         model,
         pt.join_dims(series_values, start_axis=0, n_axes=2),
         pt.join_dims(series_observed, start_axis=0, n_axes=2),
-        group_ids=pt.repeat(pt.arange(n_decoded), n_rows),
         role_ids=None if len(roles) == 1 else pt.tile(pt.concatenate(roles), n_decoded),
+        rows_per_series=n_rows,
         future=pt.join_dims(future, start_axis=0, n_axes=2),
         future_observed=pt.join_dims(future_observed, start_axis=0, n_axes=2),
         n_patches=horizon_steps // patch_size,
@@ -395,8 +395,8 @@ def _decode_blocks(
     context: TensorVariable,
     observed: TensorVariable,
     *,
-    group_ids: TensorVariable,
     role_ids: TensorVariable | None,
+    rows_per_series: TensorVariable,
     future: TensorVariable,
     future_observed: TensorVariable,
     n_patches: int,
@@ -421,16 +421,19 @@ def _decode_blocks(
 
         if role_ids is None:
             quantiles = model.context_only(
-                context, observed, group_ids, pt.constant(size, dtype="int64")
+                context,
+                observed,
+                pt.constant(size, dtype="int64"),
+                rows_per_series=rows_per_series,
             )
         else:
             quantiles = model.with_covariates(
                 context,
                 observed,
-                group_ids,
                 role_ids,
                 future[:, block_steps],
                 future_observed[:, block_steps],
+                rows_per_series=rows_per_series,
             )
         if size > 1:
             quantiles = _refine(model, quantiles, context, observed, role_ids, size)

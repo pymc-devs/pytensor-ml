@@ -27,6 +27,7 @@ _LAYER_KIND_AXES: dict[str, tuple[bool, ...]] = {
 
 # Whether each attention gate the package knows multiplies the merged heads by a sigmoid gate.
 _ATTENTION_GATES = {"none": False, "sdpa_sigmoid": True}
+_ONE_SERIES_LAYOUT = "Pass exactly one of group_ids and rows_per_series."
 
 _silu = Swish()
 
@@ -70,7 +71,7 @@ def build_timestral(config: dict, keys: KeyMap) -> tuple[list[Variable], list[Va
     group_ids = pt.vector("group_ids", dtype="int64")
     horizon_patches = pt.scalar("horizon_patches", dtype="int64")
 
-    context_forecast = model.context_only(values, observed, group_ids, horizon_patches)
+    context_forecast = model.context_only(values, observed, horizon_patches, group_ids=group_ids)
     context_forecast.name = "context_forecast"
     inputs: list[Variable] = [values, observed, group_ids, horizon_patches]
     if not config["covariate_enabled"]:
@@ -81,7 +82,7 @@ def build_timestral(config: dict, keys: KeyMap) -> tuple[list[Variable], list[Va
     known_future_mask = pt.matrix("known_future_mask", dtype="bool")
 
     covariate_forecast = model.with_covariates(
-        values, observed, group_ids, role_ids, known_future, known_future_mask
+        values, observed, role_ids, known_future, known_future_mask, group_ids=group_ids
     )
     covariate_forecast.name = "covariate_forecast"
     inputs += [role_ids, known_future, known_future_mask]
@@ -164,16 +165,32 @@ class _Timestral:
         self,
         values: TensorVariable,
         observed: TensorVariable,
-        group_ids: TensorVariable,
         horizon_patches: TensorVariable,
+        *,
+        group_ids: TensorVariable | None = None,
+        rows_per_series: TensorVariable | None = None,
     ) -> TensorVariable:
-        """Forecast from the context alone: one forecast token per horizon patch after it."""
+        """
+        Forecast from the context alone: one forecast token per horizon patch after it.
+
+        Exactly one of ``group_ids`` and ``rows_per_series`` says which rows share a series.
+        ``group_ids`` names the series of each row, and every row is scored against every other
+        row with the pairs of different series masked. ``rows_per_series`` declares that every
+        series holds that many consecutive rows, and variate attention then runs within each
+        series, at a cost linear in the number of series.
+        """
         values = self._whole_patches(values, "values")
         observed = self._whole_patches(observed, "observed")
         n_context = values.shape[1] // self.patch_size
 
         scaled, loc, scale = self._scale(values, observed)
         slot_valid = _with_query_slots(self._key_validity(observed), horizon_patches)
+        if group_ids is not None and rows_per_series is None:
+            variate_mask = _variate_mask(group_ids, slot_valid)
+        elif rows_per_series is not None and group_ids is None:
+            variate_mask = _series_variate_mask(slot_valid, rows_per_series)
+        else:
+            raise ValueError(_ONE_SERIES_LAYOUT)
 
         quantiles = self._decode(
             self._tokens(scaled, observed, horizon_patches),
@@ -181,12 +198,13 @@ class _Timestral:
             # context and the forecast tokens before it, which is the same causal rule over the
             # joined sequence.
             _causal_mask(slot_valid)[:, None],
-            _variate_mask(group_ids, slot_valid),
+            variate_mask,
             # The timestral package offsets each row's positions by its series' first observed
             # patch. Rotary attention reads only position differences within a row, so the offset
             # changes nothing and is left out.
             pt.arange(n_context + horizon_patches),
             n_context,
+            rows_per_series,
         )
         return self._denormalize(quantiles, loc[:, -1], scale[:, -1])
 
@@ -194,14 +212,18 @@ class _Timestral:
         self,
         values: TensorVariable,
         observed: TensorVariable,
-        group_ids: TensorVariable,
         role_ids: TensorVariable,
         known_future: TensorVariable,
         known_future_mask: TensorVariable,
+        *,
+        group_ids: TensorVariable | None = None,
+        rows_per_series: TensorVariable | None = None,
     ) -> TensorVariable:
         """
         Forecast with covariate rows: an encoder token and a forecast token for every patch of the
         context and the horizon, so a known covariate's future values are keys.
+
+        ``group_ids`` and ``rows_per_series`` are as in :meth:`context_only`.
         """
         values = self._whole_patches(values, "values")
         observed = self._whole_patches(observed, "observed")
@@ -236,18 +258,28 @@ class _Timestral:
         scale = pt.where(is_known[:, None], row_scale, scale)
 
         key_valid = self._key_validity(window_observed)
-        # A covariate never reads a target, and a known covariate never reads a causal row, whose
-        # future it could otherwise pass back to that row.
-        forbidden = (~is_target[:, None] & is_target[None, :]) | (
-            is_known[:, None] & ~is_known[None, :]
-        )
+        slot_valid = _with_query_slots(key_valid, n_patches)
+        if group_ids is not None and rows_per_series is None:
+            variate_mask = _variate_mask(
+                group_ids, slot_valid, _forbidden_pairs(is_target, is_known)
+            )
+        elif rows_per_series is not None and group_ids is None:
+            by_series = (-1, rows_per_series)
+            variate_mask = _series_variate_mask(
+                slot_valid,
+                rows_per_series,
+                _forbidden_pairs(is_target.reshape(by_series), is_known.reshape(by_series)),
+            )
+        else:
+            raise ValueError(_ONE_SERIES_LAYOUT)
 
         quantiles = self._decode(
             self._tokens(scaled, window_observed, n_patches),
             _window_time_mask(key_valid, n_context, self.block_size, is_known),
-            _variate_mask(group_ids, _with_query_slots(key_valid, n_patches), forbidden),
+            variate_mask,
             pt.tile(pt.arange(n_patches), 2),
             n_patches,
+            rows_per_series,
         )
         return self._denormalize(
             quantiles[:, n_context:], loc[:, n_context - 1], scale[:, n_context - 1]
@@ -311,12 +343,13 @@ class _Timestral:
         variate_mask: TensorVariable,
         positions: TensorVariable,
         n_encoder: TensorVariable,
+        rows_per_series: TensorVariable | None,
     ) -> TensorVariable:
         """Run the transformer and return normalized quantiles, ``(rows, patches, steps, levels)``."""
         time_mask, variate_mask = _additive(time_mask), _additive(variate_mask)
         hidden = tokens
         for block in self.blocks:
-            hidden = block(hidden, time_mask, variate_mask, positions)
+            hidden = block(hidden, time_mask, variate_mask, positions, rows_per_series)
 
         raw = self.head(self.out_norm(hidden)[:, n_encoder:])
         raw = pt.split_dims(raw, shape=(self.patch_size, len(self.levels)), axis=-1)
@@ -352,6 +385,7 @@ class _Block:
         variate_gated: bool,
     ):
         self.axes = axes
+        self.d_model = d_model
         self.hidden_dim = hidden_dim
 
         self.attention_norms = [
@@ -380,14 +414,23 @@ class _Block:
         time_mask: TensorVariable,
         variate_mask: TensorVariable,
         positions: TensorVariable,
+        rows_per_series: TensorVariable | None,
     ) -> TensorVariable:
         for over_time, norm, attention in zip(self.axes, self.attention_norms, self.attentions):
             if over_time:
                 x = x + attention(norm(x), time_mask, positions)
+                continue
+
+            # Variate attention treats the patches as the batch and the rows as the sequence, and
+            # has no positional encoding.
+            by_patch = norm(x).swapaxes(0, 1)
+            if rows_per_series is None:
+                attended = attention(by_patch, variate_mask)
             else:
-                # Variate attention treats the patches as the batch and the rows as the sequence,
-                # and has no positional encoding.
-                x = x + attention(norm(x).swapaxes(0, 1), variate_mask).swapaxes(0, 1)
+                # Each series of each patch is its own short sequence.
+                by_series = by_patch.reshape((-1, rows_per_series, self.d_model))
+                attended = attention(by_series, variate_mask).reshape(by_patch.shape)
+            x = x + attended.swapaxes(0, 1)
 
         fused = self.mlp_in(self.mlp_norm(x))
         gate, up = fused[..., : self.hidden_dim], fused[..., self.hidden_dim :]
@@ -652,6 +695,36 @@ def _window_time_mask(
         [decoder_to_encoder, pt.broadcast_to(decoder[None], (rows, n, n))], axis=2
     )
     return pt.concatenate([top, bottom], axis=1)[:, None]
+
+
+def _forbidden_pairs(is_target: TensorVariable, is_known: TensorVariable) -> TensorVariable:
+    """
+    Reader-to-key pairs variate attention must not open, over the last axis of the role flags.
+
+    A covariate never reads a target, and a known covariate never reads a causal row, whose future
+    it could otherwise pass back to that row.
+    """
+    return (~is_target[..., :, None] & is_target[..., None, :]) | (
+        is_known[..., :, None] & ~is_known[..., None, :]
+    )
+
+
+def _series_variate_mask(
+    slot_valid: TensorVariable,
+    rows_per_series: TensorVariable,
+    forbidden: TensorVariable | None = None,
+) -> TensorVariable:
+    """
+    Row-to-row mask within each series for every token slot, when every series holds
+    ``rows_per_series`` consecutive rows. Shape ``(slots * series, 1, rows_per_series,
+    rows_per_series)``, with ``forbidden`` of shape ``(series, rows_per_series, rows_per_series)``.
+    """
+    key_valid = slot_valid.T.reshape((slot_valid.shape[1], -1, rows_per_series))
+    mask = key_valid[:, :, None, :]
+    if forbidden is not None:
+        mask = mask & ~forbidden[None]
+    mask = mask | pt.eye(rows_per_series, dtype="bool")
+    return pt.join_dims(mask, start_axis=0, n_axes=2)[:, None]
 
 
 def _variate_mask(
