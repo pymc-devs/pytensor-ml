@@ -300,7 +300,9 @@ class _Timestral:
             return observed_patches
         # A patch after the row's first observation is a valid key even when it is empty. The
         # all-missing patches before it are padding.
-        return pt.cumsum(observed_patches, axis=-1) > 0
+        # The count is an integer: a bool cumsum has a bool type and an integer value on
+        # pytensor 3.4, which fails constant folding.
+        return pt.cumsum(observed_patches.astype("int64"), axis=-1) > 0
 
     def _decode(
         self,
